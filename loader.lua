@@ -1714,8 +1714,11 @@ function WindowUI.RunKeySystem(opts)
 	service = service or opts.PandaService
 
 	local link = opts.KeyLink
+	if link ~= nil and trim(link) == "" then
+		link = nil -- empty string counts as "not set"
+	end
 	if not link and service then
-		link = "https://pandav3.link/getkey?service=" .. service
+		link = "https://pandav3.link/getkey?service=" .. HttpService:UrlEncode(service)
 	end
 
 	local keyFile = opts.KeyFile or "WindowUI_Key.txt"
