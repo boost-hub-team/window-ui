@@ -58,6 +58,14 @@ local original = {
 local Window = WindowUI.WindowCreate({
 	Title = "WindowUI - Full Example",
 	Size = UDim2.fromOffset(480, 360),
+
+	-- KEY SYSTEM: set KeySystem = true to require a key before the window opens
+	KeySystem = false,
+	KeyLink = "examplekey.com/keysystem",
+	Key = { "Key example luau", "system LUAU" },
+	SaveKey = true,
+	-- PandaAuth (online check, sends your HWID). Uncomment and use your service name:
+	-- PandaAuth = { Service = "your-service-name" },
 })
 
 ----------------------------------------------------------------------
