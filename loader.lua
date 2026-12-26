@@ -1349,9 +1349,11 @@ function WindowUI.WindowCreate(a, b)
 			WindowUI.SetTheme(opts.Theme)
 		end
 		local ok = WindowUI.RunKeySystem(opts)
+		WindowUI.KeyPassed = ok and true or false
 		if not ok then
-			-- key window was closed without a valid key: stop this script quietly
-			task.wait(math.huge)
+			-- key window was closed without a valid key: stop the calling script
+			-- (an error is the only way to guarantee the code after WindowCreate never runs)
+			error("[WindowUI] Key system closed without a valid key - script stopped.", 0)
 		end
 	end
 	return createWindowRaw(opts)
@@ -1630,19 +1632,19 @@ end
 
 -- Hardware ID (executor's gethwid, or Roblox's analytics client id as a fallback)
 function WindowUI.GetHWID()
-	local ok, id = pcall(function()
-		if gethwid then
-			return gethwid()
-		end
-	end)
-	if ok and type(id) == "string" and id ~= "" then
-		return id
+	if type(WindowUI.HWID) == "string" and WindowUI.HWID ~= "" then
+		return WindowUI.HWID -- manual override (WindowUI.HWID = "...")
 	end
-	ok, id = pcall(function()
-		return game:GetService("RbxAnalyticsService"):GetClientId()
-	end)
-	if ok and type(id) == "string" and id ~= "" then
-		return id
+	local sources = {
+		function() return gethwid and gethwid() end,
+		function() return get_hwid and get_hwid() end,
+		function() return game:GetService("RbxAnalyticsService"):GetClientId() end,
+	}
+	for _, src in ipairs(sources) do
+		local ok, id = pcall(src)
+		if ok and type(id) == "string" and id ~= "" then
+			return id
+		end
 	end
 	return "unknown"
 end
@@ -1718,7 +1720,7 @@ function WindowUI.RunKeySystem(opts)
 		link = nil -- empty string counts as "not set"
 	end
 	if not link and service then
-		link = "https://pandav3.link/getkey?service=" .. HttpService:UrlEncode(service)
+		warn("[WindowUI] PandaAuth is on but KeyLink is not set - add KeyLink = \"<your key page>\" so players get a Get Key button.")
 	end
 
 	local keyFile = opts.KeyFile or "WindowUI_Key.txt"
@@ -1891,6 +1893,18 @@ function WindowUI.RunKeySystem(opts)
 				setStatus("Key link copied to clipboard.", "good")
 			else
 				setStatus("Select the link above and copy it (Ctrl+C).", "info")
+			end
+		end)
+	end
+
+	if service then
+		addButton("Copy HWID", 100, 0, function()
+			local hw = customHwid or WindowUI.GetHWID()
+			local copy = setclipboard or toclipboard
+			if copy and pcall(copy, hw) then
+				setStatus("HWID copied: " .. hw, "good")
+			else
+				setStatus("Your HWID: " .. hw, "info")
 			end
 		end)
 	end
