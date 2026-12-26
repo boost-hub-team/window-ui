@@ -11,7 +11,18 @@
 			Size = UDim2.fromOffset(480, 360),
 			Theme = "Dark",                 -- optional, any theme name or table
 			ToggleKey = Enum.KeyCode.RightShift, -- optional show/hide key
+
+			-- KEY SYSTEM (optional) - WindowCreate waits until a valid key is entered
+			KeySystem = true,                          -- false = no key system
+			KeyLink = "examplekey.com/keysystem",      -- shown in the key window + "Get Key" copies it
+			Key = { "Key example luau", "system LUAU" }, -- one string or a list of valid keys
+			SaveKey = true,                            -- remember the key (needs writefile/readfile)
+
+			-- PandaAuth (optional) - validates the key online, uses your HWID
+			PandaAuth = { Service = "your-service-name" }, -- or just PandaAuth = "your-service-name"
 		})
+		-- If the key window is closed without a valid key, the script stops there.
+		-- After a successful key: WindowUI.KeyInfo holds PandaAuth's reply (is_premium, expires_on...).
 
 	Tabs and elements:
 		local Tab = Window:CreateTab("Main")
@@ -1067,7 +1078,7 @@ local function arg(a, b)
 	return a
 end
 
-function WindowUI.WindowCreate(a, b)
+local function createWindowRaw(a, b)
 	local opts = arg(a, b) or {}
 	if opts.Theme then
 		WindowUI.SetTheme(opts.Theme)
@@ -1330,6 +1341,22 @@ function WindowUI.WindowCreate(a, b)
 	return self
 end
 
+-- Public WindowCreate: runs the key system first (if enabled), then builds the window
+function WindowUI.WindowCreate(a, b)
+	local opts = arg(a, b) or {}
+	if opts.KeySystem then
+		if opts.Theme then
+			WindowUI.SetTheme(opts.Theme)
+		end
+		local ok = WindowUI.RunKeySystem(opts)
+		if not ok then
+			-- key window was closed without a valid key: stop this script quietly
+			task.wait(math.huge)
+		end
+	end
+	return createWindowRaw(opts)
+end
+
 -- Alias so both naming styles work
 WindowUI.CreateWindow = WindowUI.WindowCreate
 
@@ -1573,6 +1600,333 @@ function WindowUI.Notify(a, b)
 	toast.GroupTransparency = 1
 	TweenService:Create(toast, TweenInfo.new(0.2), { GroupTransparency = 0 }):Play()
 	task.delay(opts.Duration or 4, dismiss)
+end
+
+----------------------------------------------------------------------
+-- Key system (local keys and/or PandaAuth)
+----------------------------------------------------------------------
+local HttpService = game:GetService("HttpService")
+
+local function trim(s)
+	return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function httpGet(url)
+	local ok, res = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if ok and type(res) == "string" then
+		return res
+	end
+	local req = (syn and syn.request) or request or http_request or (http and http.request)
+	if req then
+		local ok2, r = pcall(req, { Url = url, Method = "GET" })
+		if ok2 and type(r) == "table" and (r.Success or r.StatusCode == 200) then
+			return r.Body
+		end
+	end
+	return nil
+end
+
+-- Hardware ID (executor's gethwid, or Roblox's analytics client id as a fallback)
+function WindowUI.GetHWID()
+	local ok, id = pcall(function()
+		if gethwid then
+			return gethwid()
+		end
+	end)
+	if ok and type(id) == "string" and id ~= "" then
+		return id
+	end
+	ok, id = pcall(function()
+		return game:GetService("RbxAnalyticsService"):GetClientId()
+	end)
+	if ok and type(id) == "string" and id ~= "" then
+		return id
+	end
+	return "unknown"
+end
+
+-- Validates a key against PandaAuth (https://pandadevelopment.net/v2_validation)
+-- returns: ok (bool), message (string), data (table or nil)
+function WindowUI.ValidatePandaKey(service, key, hwid)
+	hwid = hwid or WindowUI.GetHWID()
+	local url = string.format(
+		"https://pandadevelopment.net/v2_validation?key=%s&service=%s&hwid=%s",
+		HttpService:UrlEncode(key), HttpService:UrlEncode(service), HttpService:UrlEncode(hwid)
+	)
+	local body = httpGet(url)
+	if not body then
+		return false, "Could not reach PandaAuth (HTTP requests are not available here)."
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if not ok or type(data) ~= "table" then
+		return false, "Unexpected response from PandaAuth."
+	end
+	if data.V2_Authentication == "success" then
+		return true, data.message or "Key accepted.", data
+	end
+	return false, data.message or data.reason or "Invalid key.", data
+end
+
+local function readSavedKey(file)
+	if not (isfile and readfile) then return nil end
+	local ok, res = pcall(function()
+		if isfile(file) then
+			return readfile(file)
+		end
+	end)
+	if ok and type(res) == "string" and trim(res) ~= "" then
+		return trim(res)
+	end
+	return nil
+end
+
+local function writeSavedKey(file, key)
+	if writefile then
+		pcall(writefile, file, key)
+	end
+end
+
+-- Shows the key window and waits. Returns true if a valid key was entered.
+function WindowUI.RunKeySystem(opts)
+	opts = opts or {}
+
+	-- local keys
+	local keys = {}
+	if type(opts.Key) == "string" then
+		keys[1] = trim(opts.Key)
+	elseif type(opts.Key) == "table" then
+		for _, k in ipairs(opts.Key) do
+			keys[#keys + 1] = trim(k)
+		end
+	end
+
+	-- PandaAuth settings
+	local service, customHwid
+	if type(opts.PandaAuth) == "string" then
+		service = opts.PandaAuth
+	elseif type(opts.PandaAuth) == "table" then
+		service, customHwid = opts.PandaAuth.Service, opts.PandaAuth.HWID
+	end
+	service = service or opts.PandaService
+
+	local link = opts.KeyLink
+	if not link and service then
+		link = "https://pandav3.link/getkey?service=" .. service
+	end
+
+	local keyFile = opts.KeyFile or "WindowUI_Key.txt"
+	local saveKey = opts.SaveKey ~= false
+
+	-- returns ok, message
+	local function check(raw)
+		local key = trim(raw)
+		if key == "" then
+			return false, "Please enter a key."
+		end
+		for _, k in ipairs(keys) do
+			if k ~= "" and key == k then
+				return true, "Key accepted."
+			end
+		end
+		if service then
+			local ok, msg, data = WindowUI.ValidatePandaKey(service, key, customHwid)
+			if ok then
+				WindowUI.KeyInfo = data
+				return true, msg
+			end
+			return false, msg
+		end
+		return false, "Invalid key."
+	end
+
+	-- already have a saved valid key? skip the window
+	if saveKey then
+		local saved = readSavedKey(keyFile)
+		if saved then
+			local ok = check(saved)
+			if ok then
+				return true
+			end
+		end
+	end
+
+	local done, success = false, false
+	local win = createWindowRaw({
+		Title = opts.KeyTitle or ((opts.Title or "Script") .. " - Key System"),
+		Size = UDim2.fromOffset(420, 260),
+		Dialog = true,
+		Resizable = false,
+		ShowMinimize = false,
+		ShowMaximize = false,
+		OnClose = function()
+			done = true
+		end,
+	})
+	local body = win.Body
+
+	local msg = create("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(14, 10),
+		Size = UDim2.new(1, -28, 0, 34),
+		Text = opts.KeyText or "Enter your key to continue.",
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Parent = body,
+	})
+	labelStyle(msg)
+
+	local box = create("TextBox", {
+		Position = UDim2.fromOffset(14, 48),
+		Size = UDim2.new(1, -28, 0, 28),
+		ClearTextOnFocus = false,
+		Text = "",
+		PlaceholderText = "Paste your key here",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = body,
+	})
+	corner(3, box)
+	bind(box, {
+		BackgroundColor3 = "Control", TextColor3 = "Text",
+		PlaceholderColor3 = "TextDim", Font = "Font", TextSize = "TextSize",
+	})
+	local boxStroke = create("UIStroke", {
+		Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = box,
+	})
+	bind(boxStroke, { Color = "ButtonBorder" })
+	create("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), Parent = box })
+	box.Focused:Connect(function() boxStroke.Color = T.Accent end)
+	box.FocusLost:Connect(function() boxStroke.Color = T.ButtonBorder end)
+
+	-- read-only box with the link (so it can always be selected and copied)
+	if link then
+		local linkBox = create("TextBox", {
+			Position = UDim2.fromOffset(14, 82),
+			Size = UDim2.new(1, -28, 0, 22),
+			ClearTextOnFocus = false,
+			TextEditable = false,
+			Text = link,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Parent = body,
+		})
+		corner(3, linkBox)
+		bind(linkBox, {
+			BackgroundColor3 = "Client", TextColor3 = "Accent", Font = "Font", TextSize = "TextSize",
+		})
+		create("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), Parent = linkBox })
+	end
+
+	local status = create("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(14, 110),
+		Size = UDim2.new(1, -28, 0, 44),
+		Text = "",
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Parent = body,
+	})
+	bind(status, { Font = "Font", TextSize = "TextSize", TextColor3 = "TextDim" })
+
+	local function setStatus(text, kind)
+		status.Text = text
+		if kind == "bad" then
+			status.TextColor3 = Color3.fromRGB(200, 40, 40)
+		elseif kind == "good" then
+			status.TextColor3 = Color3.fromRGB(30, 140, 50)
+		else
+			status.TextColor3 = T.TextDim
+		end
+	end
+
+	-- button row
+	local bottom = create("Frame", {
+		BorderSizePixel = 0,
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 46),
+		Parent = body,
+	})
+	bind(bottom, { BackgroundColor3 = "Client" })
+	local sep = create("Frame", { BorderSizePixel = 0, Size = UDim2.new(1, 0, 0, 1), Parent = bottom })
+	bind(sep, { BackgroundColor3 = "Divider" })
+	create("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 8),
+		Parent = bottom,
+	})
+	create("UIPadding", { PaddingRight = UDim.new(0, 12), Parent = bottom })
+
+	local function addButton(text, width, order, fn)
+		local btn = create("TextButton", {
+			BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+			Size = UDim2.fromOffset(width, 26), LayoutOrder = order, Parent = bottom,
+		})
+		skin(btn, ButtonSkin)
+		local l = create("TextLabel", {
+			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+			ZIndex = 2, Text = text, Parent = btn,
+		})
+		labelStyle(l)
+		btn.MouseButton1Click:Connect(fn)
+		return btn
+	end
+
+	if link then
+		addButton("Get Key", 90, 1, function()
+			local copy = setclipboard or toclipboard
+			local copied = copy and pcall(copy, link)
+			if copied then
+				setStatus("Key link copied to clipboard.", "good")
+			else
+				setStatus("Select the link above and copy it (Ctrl+C).", "info")
+			end
+		end)
+	end
+
+	local checking = false
+	local function submit()
+		if checking or done then return end
+		checking = true
+		setStatus("Checking key...", "info")
+		local ok, message = check(box.Text)
+		if ok then
+			setStatus(message, "good")
+			if saveKey then
+				writeSavedKey(keyFile, trim(box.Text))
+			end
+			success = true
+			done = true
+			task.delay(0.4, function()
+				win:Close()
+			end)
+		else
+			setStatus(message, "bad")
+			checking = false
+		end
+	end
+
+	addButton("Check Key", 100, 2, function()
+		task.spawn(submit)
+	end)
+	box.FocusLost:Connect(function(enter)
+		if enter then
+			task.spawn(submit)
+		end
+	end)
+
+	while not done do
+		task.wait(0.1)
+	end
+	return success
 end
 
 return WindowUI
