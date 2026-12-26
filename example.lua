@@ -60,7 +60,7 @@ local Window = WindowUI.WindowCreate({
 	Size = UDim2.fromOffset(480, 360),
 
 	-- KEY SYSTEM: set KeySystem = true to require a key before the window opens
-	KeySystem = false,
+	KeySystem = true,
 	KeyLink = "examplekey.com/keysystem",
 	Key = { "Key example luau", "system LUAU" },
 	SaveKey = true,
